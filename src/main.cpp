@@ -7,7 +7,12 @@
 SX1262 radio = new Module(8, 14, 12, 13);
 SSD1306Wire oled(0x3c, 17, 18, GEOMETRY_128_64, I2C_ONE, 400000);
 
+// Config
 const uint8_t my_address = 2;
+const uint8_t default_ttl = 3;
+const uint8_t packet_buffer_size = 10;
+uint16_t curr_packet_ID = 0;
+
 int init_state;
 int state_receiving =-1;
 unsigned long flash_timer;
@@ -18,20 +23,48 @@ void IRAM_ATTR onReceive() {
   packet_received = true;
 }
 
+struct seenPacket {
+  uint8_t Sender_Address;
+  uint8_t Receiver_Address;
+  uint16_t ID;
+  uint8_t type;
+};
+
+std::vector<seenPacket> seenPackets;
+
 class Packet{
   public:
     uint8_t Sender_Address;
     uint8_t Receiver_Address;
+    uint16_t ID;
     uint8_t type;
+    uint8_t ttl;
     String payload;
 };
 
-std::vector<uint8_t> serializePacket(Packet packet){
+bool checkDuplicatePacket(const std::vector<seenPacket>& seenPackets, const Packet& packet){
+
+  for (const seenPacket& entry : seenPackets){
+
+    if (entry.Sender_Address == packet.Sender_Address && entry.Receiver_Address == packet.Receiver_Address && entry.ID == packet.ID && entry.type == packet.type){
+      return true;
+    }
+  }
+  return false;
+
+}
+
+std::vector<uint8_t> serializePacket(const Packet& packet){
   std::vector<uint8_t> data;
 
   data.push_back(packet.Sender_Address);
   data.push_back(packet.Receiver_Address);
+  
+  data.push_back(packet.ID >> 8);
+  data.push_back(packet.ID & 0xFF);
+
   data.push_back(packet.type);
+  data.push_back(packet.ttl);
 
   for (int i=0; i<packet.payload.length(); i++){
     data.push_back(packet.payload[i]);
@@ -40,14 +73,18 @@ std::vector<uint8_t> serializePacket(Packet packet){
   return data;
 }
 
-Packet deserializePacket(std::vector<uint8_t> data){
+Packet deserializePacket(const std::vector<uint8_t>& data){
   Packet packet;
 
   packet.Sender_Address = data[0];
   packet.Receiver_Address = data[1];
-  packet.type = data[2];
 
-  for (int i=3; i<data.size(); i++){
+  packet.ID = (static_cast<uint16_t>(data[2]) << 8) | data[3];
+
+  packet.type = data[4];
+  packet.ttl = data[5];
+
+  for (int i=6; i<data.size(); i++){
     packet.payload += static_cast<char>(data[i]);
   }
 
@@ -109,44 +146,64 @@ void loop() {
       size_t length = radio.getPacketLength();
       std::vector<uint8_t> data(length);
       int state = radio.readData(data.data(), data.size());
-      if (state == 0) {
+      if (state == 0 && data.size() >= 6) {
         Packet packet = deserializePacket(data);
-        
-        if (packet.Receiver_Address == my_address){ // Check that the packet is addressed to this device
-          if (packet.type == 0){ // MSG Packet type
-            // Receive packet
+        if (!checkDuplicatePacket(seenPackets, packet)){ // Check whether it is a duplicate
+          seenPackets.push_back({packet.Sender_Address, packet.Receiver_Address, packet.ID, packet.type});
+
+          if (packet.Receiver_Address == my_address){ // Check that the packet is addressed to this device
+            if (packet.type == 0){ // MSG Packet type
+              // Receive packet
+              digitalWrite(35, HIGH);
+              oled.clear();
+              oled.setFont(ArialMT_Plain_10);
+              oled.drawStringMaxWidth(0, 0, 128, packet.payload.c_str());
+              oled.display();
+              flash_timer = millis();
+  
+              // Debug info printed to the Serial Monitor
+              Serial.println(packet.Sender_Address);
+              Serial.println(packet.Receiver_Address);
+              Serial.println(packet.payload);
+  
+              // Send ACK packet back
+              radio.clearDio1Action();
+  
+              Packet ACKpacket;
+              ACKpacket.Sender_Address = my_address;
+              ACKpacket.Receiver_Address = packet.Sender_Address;
+              ACKpacket.ID = packet.ID; // An ACK has the same ID as the message it is linked to
+              ACKpacket.type = 1;
+              ACKpacket.ttl = default_ttl;
+  
+              std::vector<uint8_t> data = serializePacket(ACKpacket);
+              radio.transmit(data.data(), data.size());
+
+              radio.setDio1Action(onReceive);
+            } else if (packet.type == 1){  
+              oled.drawLine(2, 58, 5, 61);
+              oled.drawLine(5, 61, 10, 53);
+              oled.display();
+            }
+          } else { // Packet meant for different device
             digitalWrite(35, HIGH);
-            oled.clear();
-            oled.setFont(ArialMT_Plain_10);
-            oled.drawStringMaxWidth(0, 0, 128, packet.payload.c_str());
-            oled.display();
             flash_timer = millis();
+            if (packet.ttl > 0){
+              Packet forwardPacket = packet;
+              forwardPacket.ttl--;
 
-            // Debug info printed to the Serial Monitor
-            Serial.println(packet.Sender_Address);
-            Serial.println(packet.Receiver_Address);
-            Serial.println(packet.payload);
+              radio.clearDio1Action();
+              std::vector<uint8_t> data = serializePacket(forwardPacket);
+              radio.transmit(data.data(), data.size()); // Transmit the data over radio
 
-            // Send ACK packet back
-            radio.clearDio1Action();
-
-            Packet ACKpacket;
-            ACKpacket.Sender_Address = my_address;
-            ACKpacket.Receiver_Address = packet.Sender_Address;
-            ACKpacket.type = 1;
-
-            std::vector<uint8_t> data = serializePacket(ACKpacket);
-            int transmit_state = radio.transmit(data.data(), data.size());
-
-            radio.setDio1Action(onReceive);
-          } else if (packet.type == 1){  
-            oled.drawLine(2, 58, 5, 61);
-            oled.drawLine(5, 61, 10, 53);
-            oled.display();
+              radio.setDio1Action(onReceive); // Go back to receiving mode right after transmitting
+  
+            } else if (packet.ttl == 0){
+              Serial.println("Packet from "+String(packet.Sender_Address)+" to "+String(packet.Receiver_Address)+" has been dropped (ttl)");
+            }
+  
           }
-        } else {
-          digitalWrite(35, HIGH); // I'll use the flash for dropped packets for now, just to visually see them reach all the devices
-          flash_timer = millis();
+
         }
 
       } else {
@@ -162,6 +219,10 @@ void loop() {
     Packet packet;
     packet.Sender_Address = my_address;
     packet.type = 0;
+    packet.ttl = default_ttl;
+
+    packet.ID = curr_packet_ID;
+    curr_packet_ID++;
 
     // Expected input in Serial Monitor: 1|Hello
 
@@ -179,6 +240,10 @@ void loop() {
 
   if (millis() - flash_timer > 300) {
     digitalWrite(35, LOW);
+  }
+
+  while (seenPackets.size() > packet_buffer_size){
+    seenPackets.erase(seenPackets.begin());
   }
 
   oled.drawString(123, 53, String(my_address).c_str());
