@@ -5,5 +5,5 @@
 - type (Byte 4)
 - payload (from byte 5 to the end)
 ##### Packet types
-- 1 - MSG
-- 2 - ACK
+- 0 - MSG
+- 1 - ACK

@@ -1,0 +1,1 @@
+The goal is to have identical firmware running on both boards, allowing either device to transmit or receive messages. The radio chip can transmit and receive, but it cannot do both simultaneously. The devices should stay in receiving mode and temporarily switch to transmission mode when sending a message.
